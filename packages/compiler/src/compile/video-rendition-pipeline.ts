@@ -27,6 +27,10 @@ import {
   VP9_VIDEO_CODEC_COMPILER,
   type VideoCodecCompiler
 } from "./video-codec-compiler.js";
+import {
+  createUnitStageCache,
+  type UnitStageCache
+} from "./unit-stage-cache.js";
 import { writeVideoYuvUnitSpool } from "./video-yuv-spool.js";
 import { verifyPackedAlphaWitness } from "./verify-packed-alpha-witness.js";
 
@@ -38,6 +42,13 @@ export interface CompileVideoEncodingRenditionsInput {
   readonly executable: string;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  /**
+   * Shared per-unit staging cache. When present, extraction and YUV spooling
+   * are deduplicated across codec lanes and spools stay alive until the
+   * caller disposes the cache; when absent, an ephemeral cache is created and
+   * disposed inside this call.
+   */
+  readonly stageCache?: Readonly<UnitStageCache>;
 }
 
 export interface CompiledVideoEncodingRenditions {
@@ -89,7 +100,10 @@ async function compileCodecRenditions<
   const invocations: CompileInvocationDetails[] = [];
   const bootstrapUnits = deriveReadiness(input.project).bootstrapUnits;
   const witnessUnit = bootstrapUnits[0];
-  for (const rendition of input.encoding.renditions) {
+  const ownsStageCache = input.stageCache === undefined;
+  const stageCache = input.stageCache ?? createUnitStageCache(1);
+  try {
+    for (const rendition of input.encoding.renditions) {
     const geometry = deriveVideoRenditionGeometry({
       canvasWidth: input.project.canvas.width,
       canvasHeight: input.project.canvas.height,
@@ -128,27 +142,54 @@ async function compileCodecRenditions<
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
         ...(input.signal === undefined ? {} : { signal: input.signal })
       };
+      const staged = await stageCache.get(
+        unitStageKey(
+          unit.id,
+          rendition,
+          geometry,
+          compiler.bitDepth(input.encoding)
+        ),
+        async () => {
+          const rgba16 = await extractRgba16Range(extraction);
+          const firstFrame = rgba16[0];
+          if (firstFrame === undefined) {
+            throw new CompilerError(
+              "IO_FAILED",
+              `Canonical extraction for ${unit.id} has no frames`
+            );
+          }
+          const spool = await writeVideoYuvUnitSpool({
+            geometry,
+            frameRate: input.project.frameRate,
+            bitDepth: compiler.bitDepth(input.encoding),
+            frames: rgba16,
+            ...(input.signal === undefined ? {} : { signal: input.signal })
+          });
+          return Object.freeze({
+            staged: Object.freeze({
+              source: spool.source,
+              frameCount: spool.frameCount,
+              firstFrame: firstFrame.slice(),
+              extractionArguments: createExtractRgba16RangeInvocation(extraction)
+                .arguments
+            }),
+            cleanup: spool.cleanup
+          });
+        }
+      );
       invocations.push(Object.freeze({
         operation: `${input.encoding.codec}:${rendition.id}:${unit.id}:scale-rgba`,
         tool: "ffmpeg",
         arguments: redactArguments(
-          createExtractRgba16RangeInvocation(extraction).arguments,
+          staged.extractionArguments,
           source.input.path,
           `$SPOOL/${unit.source}`
         )
       }));
-      const rgba16 = await extractRgba16Range(extraction);
       if (
         input.layout === "packed-alpha" &&
         unit.id === witnessUnit
       ) {
-        const firstFrame = rgba16[0];
-        if (firstFrame === undefined) {
-          throw new CompilerError(
-            "IO_FAILED",
-            `Canonical bootstrap unit ${unit.id} has no witness frame`
-          );
-        }
         witnessCandidates = selectPackedAlphaWitnessCandidates({
           bootstrapUnits,
           frames: [{
@@ -156,38 +197,27 @@ async function compileCodecRenditions<
             frame: 0,
             width: rendition.width,
             height: rendition.height,
-            rgba: firstFrame
+            rgba: staged.firstFrame
           }]
         });
       }
-      const spool = await writeVideoYuvUnitSpool({
+      const encoded = await compiler.encode({
+        unitId: unit.id,
+        expectedFrames: staged.frameCount,
+        source: staged.source,
+        encoding: input.encoding,
+        rendition,
         geometry,
-        frameRate: input.project.frameRate,
-        bitDepth: compiler.bitDepth(input.encoding),
-        frames: rgba16,
+        executable: input.executable,
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
         ...(input.signal === undefined ? {} : { signal: input.signal })
       });
-      try {
-        const encoded = await compiler.encode({
-          unitId: unit.id,
-          expectedFrames: spool.frameCount,
-          source: spool.source,
-          encoding: input.encoding,
-          rendition,
-          geometry,
-          executable: input.executable,
-          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-          ...(input.signal === undefined ? {} : { signal: input.signal })
-        });
-        invocations.push(Object.freeze({
-          operation: `${input.encoding.codec}:${rendition.id}:${unit.id}:encode`,
-          tool: "ffmpeg",
-          arguments: encoded.invocationArguments
-        }));
-        encodedUnits.push(encoded.unit);
-      } finally {
-        await spool.cleanup();
-      }
+      invocations.push(Object.freeze({
+        operation: `${input.encoding.codec}:${rendition.id}:${unit.id}:encode`,
+        tool: "ffmpeg",
+        arguments: encoded.invocationArguments
+      }));
+      encodedUnits.push(encoded.unit);
     }
     const prepared = compiler.prepare({
       encoding: input.encoding,
@@ -224,10 +254,30 @@ async function compileCodecRenditions<
       ...prepared,
       outputQualification: verified.witness
     }));
+    }
+  } finally {
+    if (ownsStageCache) {
+      await stageCache.disposeAll();
+    }
   }
   return Object.freeze({
     renditions: Object.freeze(renditions),
     invocations: Object.freeze(invocations)
+  });
+}
+
+/** Identity of one codec-neutral staged spool across codec lanes. */
+function unitStageKey(
+  unitId: string,
+  rendition: Readonly<{ readonly width: number; readonly height: number }>,
+  geometry: Readonly<unknown>,
+  bitDepth: 8 | 10
+): string {
+  return JSON.stringify({
+    unit: unitId,
+    rendition: [rendition.width, rendition.height],
+    geometry,
+    bitDepth
   });
 }
 

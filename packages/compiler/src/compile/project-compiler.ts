@@ -40,6 +40,8 @@ import {
   prepareProjectSources
 } from "./project-source.js";
 import { toolchainInvocations } from "./toolchain-invocations.js";
+import { resolveConcurrency } from "./task-pool.js";
+import { createUnitStageCache } from "./unit-stage-cache.js";
 import { compileVideoEncodingRenditions } from "./video-rendition-pipeline.js";
 
 /** Compile and atomically publish one complete codec bundle directory. */
@@ -189,34 +191,64 @@ export async function buildNormalizedProjectBundleArtifact(
       ...(options.invocations ?? []),
       ...[...sources.values()].flatMap(({ invocations }) => invocations)
     ];
-    for (const encoding of project.encodings) {
-      const compiled = await compileVideoEncodingRenditions({
-        project,
-        encoding,
-        layout,
-        sources,
-        executable: provenance.executable,
-        ...(options.mediaTimeoutMs === undefined
-          ? {}
-          : { timeoutMs: options.mediaTimeoutMs }),
-        ...(options.signal === undefined ? {} : { signal: options.signal })
-      });
-      allInvocations.push(...compiled.invocations);
-      const assembled = compileProjectEncoding({
-        project,
-        encoding,
-        layout,
-        renditions: compiled.renditions
-      });
-      assets.push(Object.freeze({
-        codec: encoding.codec,
-        filename: `${encoding.codec}.avl`,
-        assetBytes: assembled.assetBytes,
-        bytes: assembled.bytes,
-        sha256: assembled.sha256,
-        manifest: assembled.manifest,
-        invocations: compiled.invocations
-      }));
+    const stageCache = createUnitStageCache(
+      resolveConcurrency(process.env.AVAL_STAGE_CONCURRENCY, 2)
+    );
+    const laneAbort = new AbortController();
+    if (options.signal !== undefined) {
+      if (options.signal.aborted) {
+        laneAbort.abort();
+      } else {
+        options.signal.addEventListener(
+          "abort",
+          () => {
+            laneAbort.abort();
+          },
+          { once: true }
+        );
+      }
+    }
+    try {
+      const compiledLanes = await Promise.all(
+        project.encodings.map(async (encoding) => {
+          const compiled = await compileVideoEncodingRenditions({
+            project,
+            encoding,
+            layout,
+            sources,
+            executable: provenance.executable,
+            stageCache,
+            ...(options.mediaTimeoutMs === undefined
+              ? {}
+              : { timeoutMs: options.mediaTimeoutMs }),
+            signal: laneAbort.signal
+          });
+          const assembled = compileProjectEncoding({
+            project,
+            encoding,
+            layout,
+            renditions: compiled.renditions
+          });
+          return Object.freeze({ encoding, compiled, assembled });
+        })
+      );
+      for (const { encoding, compiled, assembled } of compiledLanes) {
+        allInvocations.push(...compiled.invocations);
+        assets.push(Object.freeze({
+          codec: encoding.codec,
+          filename: `${encoding.codec}.avl`,
+          assetBytes: assembled.assetBytes,
+          bytes: assembled.bytes,
+          sha256: assembled.sha256,
+          manifest: assembled.manifest,
+          invocations: compiled.invocations
+        }));
+      }
+    } catch (error) {
+      laneAbort.abort();
+      throw error;
+    } finally {
+      await stageCache.disposeAll();
     }
     await verifyFfmpegProvenance(provenance, options.signal);
     allInvocations.push(...toolchainInvocations("verify"));

@@ -1,3 +1,4 @@
+import { endianness } from "node:os";
 import { dirname } from "node:path";
 
 import { CompilerError } from "../diagnostics.js";
@@ -88,6 +89,8 @@ export interface ExtractRgbaRangeInput {
   readonly timeoutMs?: number;
 }
 
+const HOST_LITTLE_ENDIAN = endianness() === "LE";
+
 /** Decode one bounded range to canonical little-endian RGBA16 channels. */
 export async function extractRgba16Range(
   input: ExtractRgbaRangeInput
@@ -122,6 +125,13 @@ export async function extractRgba16Range(
       index * frameBytes,
       (index + 1) * frameBytes
     );
+    if (HOST_LITTLE_ENDIAN && bytes.byteOffset % 2 === 0) {
+      return new Uint16Array(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength / 2
+      );
+    }
     const channels = new Uint16Array(bytes.byteLength / 2);
     for (let offset = 0; offset < bytes.byteLength; offset += 2) {
       channels[offset / 2] = bytes[offset]! | bytes[offset + 1]! << 8;
