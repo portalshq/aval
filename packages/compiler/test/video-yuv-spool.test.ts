@@ -50,6 +50,51 @@ describe("codec-neutral YUV unit spool", () => {
     await expect(stat(spool.source.path)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("writes byte-identical spools for serial and worker-thread staging", async () => {
+    const geometry = deriveVideoRenditionGeometry({
+      canvasWidth: 4,
+      canvasHeight: 4,
+      layout: "packed-alpha",
+      visibleWidth: 4,
+      visibleHeight: 4,
+      storage: { widthAlignment: 2, heightAlignment: 2 }
+    });
+    const frames = Array.from({ length: 9 }, (_, frameIndex) => {
+      const frame = new Uint16Array(4 * 4 * 4);
+      for (let pixel = 0; pixel < 4 * 4; pixel += 1) {
+        const offset = pixel * 4;
+        frame[offset] = (frameIndex * 997 + pixel * 131) & 0xffff;
+        frame[offset + 1] = (frameIndex * 601 + pixel * 89) & 0xffff;
+        frame[offset + 2] = (frameIndex * 433 + pixel * 57) & 0xffff;
+        frame[offset + 3] = pixel % 3 === 0 ? 0 : 65_535;
+      }
+      return frame;
+    });
+
+    const serial = await writeVideoYuvUnitSpool({
+      geometry,
+      frameRate: { numerator: 30, denominator: 1 },
+      bitDepth: 8,
+      frames,
+      temporaryRoot: root,
+      concurrency: 1
+    });
+    const parallel = await writeVideoYuvUnitSpool({
+      geometry,
+      frameRate: { numerator: 30, denominator: 1 },
+      bitDepth: 8,
+      frames,
+      temporaryRoot: root,
+      concurrency: 4
+    });
+
+    expect(new Uint8Array(await readFile(parallel.source.path))).toEqual(
+      new Uint8Array(await readFile(serial.source.path))
+    );
+    await serial.cleanup();
+    await parallel.cleanup();
+  });
+
   it("writes little-endian yuv420p10le without downconverting RGBA16", async () => {
     const geometry = deriveVideoRenditionGeometry({
       canvasWidth: 2,

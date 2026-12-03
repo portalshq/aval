@@ -1,6 +1,7 @@
 import { mkdtemp, open, rm, statfs } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 
 import type { VideoRenditionGeometry } from "@pixel-point/aval-format";
 
@@ -8,7 +9,9 @@ import { throwIfAborted } from "../cancellation.js";
 import { CompilerError } from "../diagnostics.js";
 import type { RawYuv420FrameSource } from "../ffmpeg/video-encode-unit.js";
 import type { Rational } from "../model.js";
+import type { FrameStageTask } from "./frame-stage-worker.js";
 import { convertRgba16ToYuv420 } from "./rgba16-to-yuv420.js";
+import { resolveConcurrency } from "./task-pool.js";
 import { composeVideoSurfaceRgba16 } from "./video-surface-rgba16.js";
 
 const DISK_HEADROOM_BYTES = 64 * 1024 * 1024;
@@ -26,6 +29,13 @@ export interface WriteVideoYuvUnitSpoolInput {
   readonly frames: readonly Uint16Array[];
   readonly temporaryRoot?: string;
   readonly signal?: AbortSignal;
+  /**
+   * Frame staging worker count. Frames are composed and converted with the
+   * exact serial functions inside worker_threads and positional-written into
+   * the spool, so output is byte-identical regardless of concurrency. 1 keeps
+   * the legacy serial loop; AVAL_STAGE_WORKERS overrides when unset.
+   */
+  readonly concurrency?: number;
 }
 
 /** Write complete visible RGBA16 frames into a private codec-neutral YUV spool. */
@@ -52,18 +62,26 @@ export async function writeVideoYuvUnitSpool(
   let complete = false;
   try {
     handle = await open(path, "wx", 0o600);
-    for (const frame of input.frames) {
-      throwIfAborted(input.signal);
-      const surface = composeVideoSurfaceRgba16(frame, input.geometry);
-      const yuv = convertRgba16ToYuv420(surface, {
-        width: input.geometry.codedWidth,
-        height: input.geometry.codedHeight,
-        bitDepth: input.bitDepth
-      });
-      if (yuv.byteLength !== frameBytes) {
-        throw new CompilerError("IO_FAILED", "YUV spool frame byte count changed");
+    const workers = resolveStageWorkers(input);
+    if (workers > 1 && input.frames.length > 1) {
+      await stageFramesInWorkers(path, input, frameBytes, workers);
+    } else {
+      for (const frame of input.frames) {
+        throwIfAborted(input.signal);
+        const surface = composeVideoSurfaceRgba16(frame, input.geometry);
+        const yuv = convertRgba16ToYuv420(surface, {
+          width: input.geometry.codedWidth,
+          height: input.geometry.codedHeight,
+          bitDepth: input.bitDepth
+        });
+        if (yuv.byteLength !== frameBytes) {
+          throw new CompilerError(
+            "IO_FAILED",
+            "YUV spool frame byte count changed"
+          );
+        }
+        await writeAll(handle, yuv, input.signal);
       }
-      await writeAll(handle, yuv, input.signal);
     }
     await handle.sync();
     await handle.close();
@@ -147,6 +165,129 @@ async function requireDisk(root: string, bytes: number): Promise<void> {
       cause: error
     });
   }
+}
+
+const SOURCE_IS_TYPESCRIPT = import.meta.url.endsWith(".ts");
+const SIBLING_EXTENSION = SOURCE_IS_TYPESCRIPT ? ".ts" : ".js";
+
+/** Worker entry: compiled sibling in dist, type-stripped source under vitest. */
+function workerModule(): URL {
+  return new URL(
+    `./frame-stage-worker${SIBLING_EXTENSION}`,
+    import.meta.url
+  );
+}
+
+/** Module URLs the worker imports: compiled siblings or source under vitest. */
+function siblingModuleUrl(name: string): string {
+  return new URL(`${name}${SIBLING_EXTENSION}`, import.meta.url).href;
+}
+
+function resolveStageWorkers(
+  input: Readonly<WriteVideoYuvUnitSpoolInput>
+): number {
+  const fallback = Math.min(availableParallelism(), 8);
+  const requested = resolveConcurrency(
+    process.env.AVAL_STAGE_WORKERS,
+    input.concurrency ?? fallback
+  );
+  return Math.max(1, Math.min(requested, input.frames.length));
+}
+
+/**
+ * Fan frames across workers by contiguous chunk. Each frame is sliced so it
+ * owns a private ArrayBuffer — frames decoded by extractRgba16Range are views
+ * over one shared stdout buffer and cannot be transferred individually.
+ */
+async function stageFramesInWorkers(
+  path: string,
+  input: Readonly<WriteVideoYuvUnitSpoolInput>,
+  frameBytes: number,
+  workers: number
+): Promise<void> {
+  const chunkSize = Math.ceil(input.frames.length / workers);
+  const tasks: Promise<void>[] = [];
+  for (let start = 0; start < input.frames.length; start += chunkSize) {
+    throwIfAborted(input.signal);
+    tasks.push(
+      runStageWorker(
+        {
+          path,
+          geometry: input.geometry,
+          bitDepth: input.bitDepth,
+          frames: input.frames
+            .slice(start, start + chunkSize)
+            .map((frame) => frame.slice()),
+          startIndex: start,
+          frameBytes,
+          modules: {
+            surface: siblingModuleUrl("./video-surface-rgba16"),
+            convert: siblingModuleUrl("./rgba16-to-yuv420")
+          }
+        },
+        input.signal
+      )
+    );
+  }
+  await Promise.all(tasks);
+}
+
+function runStageWorker(
+  task: Readonly<FrameStageTask>,
+  signal?: AbortSignal
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const worker = new Worker(workerModule(), {
+      workerData: task,
+      transferList: task.frames.map(
+        (frame) => frame.buffer as ArrayBuffer
+      ),
+      ...(SOURCE_IS_TYPESCRIPT
+        ? {
+            execArgv: [
+              "--experimental-strip-types",
+              "--import",
+              new URL("./strip-types-hooks.mjs", import.meta.url).href
+            ]
+          }
+        : {})
+    });
+    const onAbort = (): void => {
+      void worker.terminate();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const settle = (error?: unknown): void => {
+      signal?.removeEventListener("abort", onAbort);
+      if (error === undefined) {
+        resolve();
+      } else {
+        reject(error instanceof Error ? error : new CompilerError(
+          "IO_FAILED",
+          "YUV frame stage worker failed",
+          { cause: error }
+        ));
+      }
+    };
+    worker.once("message", (message: { type?: string; message?: string }) => {
+      if (message?.type === "done") {
+        settle();
+      } else {
+        settle(new CompilerError(
+          "IO_FAILED",
+          `YUV frame stage worker failed: ${String(message?.message)}`
+        ));
+      }
+    });
+    worker.once("error", settle);
+    worker.once("exit", (code) => {
+      if (code !== 0) {
+        settle(new CompilerError(
+          "IO_FAILED",
+          `YUV frame stage worker exited with code ${String(code)}`
+        ));
+      }
+    });
+  });
 }
 
 async function writeAll(
