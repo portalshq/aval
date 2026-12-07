@@ -119,6 +119,24 @@ run for a long time. Add `--media-timeout-ms <positive-integer>` only when your
 build environment needs an explicit upper bound; cancellation and compiler
 resource limits remain active either way.
 
+## Parallel compilation and resource tuning
+
+Project builds encode requested codecs in parallel and reuse extraction and
+YUV staging when a unit's rendition geometry and bit depth match. Frame
+composition and YUV conversion still use the compiler's JavaScript functions,
+distributed across Node.js `worker_threads`; parallel scheduling preserves the
+same staged bytes.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `AVAL_STAGE_WORKERS` | `min(availableParallelism(), 8)` | Frame workers per unit, capped at frame count; `1` uses serial staging. |
+| `AVAL_STAGE_CONCURRENCY` | `2` | Maximum distinct unit-stage jobs shared by codec lanes. |
+
+Both settings control staging, not codec-lane or FFmpeg encoder concurrency.
+Lower both on memory-constrained machines; see the repository
+[compiler guide](../../docs/compiler.md#parallel-project-compilation) for
+resource details, a measured benchmark, and focused regression tests.
+
 ## Direct media input
 
 Direct input requires one explicit codec and produces the same one-codec bundle

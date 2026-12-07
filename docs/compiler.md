@@ -21,6 +21,57 @@ results. In explicit projects, visual-seam heuristic misses are reported for
 review while author-selected source pixels remain unchanged. Temporary paths do
 not enter compiled bytes.
 
+## Parallel project compilation
+
+Project compilation runs one lane per requested codec concurrently. Lanes share
+the same in-flight unit extraction and YUV spool when the unit, rendition size,
+derived geometry, and bit depth match. A codec that needs different padding or
+alignment gets a separate spool. Spools remain available until all lanes finish
+and are then cleaned up.
+
+Frame staging runs the existing JavaScript RGBA16 composition and YUV conversion
+functions in Node.js `worker_threads`; it does not substitute FFmpeg filters or
+change the pixel math. Workers write each frame to its fixed offset in the spool,
+so scheduling order does not change the staged bytes.
+
+| Environment variable | Default | Controls |
+| --- | --- | --- |
+| `AVAL_STAGE_WORKERS` | `min(availableParallelism(), 8)` | Frame workers per unit, capped at frame count. `1` uses serial staging. |
+| `AVAL_STAGE_CONCURRENCY` | `2` | Maximum distinct unit-stage jobs active across codec lanes. |
+
+These limits apply to staging only: codec lanes and their FFmpeg encoders still
+run concurrently. The two settings multiply the number of active staging
+workers, and worker input frames are copied into transferable buffers. On a
+memory-constrained host, lower both values, for example:
+
+```sh
+AVAL_STAGE_WORKERS=2 AVAL_STAGE_CONCURRENCY=1 \
+  npx @pixel-point/aval-compiler compile motion.json --out dist/motion
+```
+
+This reduces staging parallelism but does not serialize codec lanes. Encoder
+thread limits remain controlled by each encoding's project options.
+
+On the same local machine and encoding settings, one 191-frame packed-alpha
+unit compiled to AV1, VP9, H.265, and H.264 in 9m24s with the stock
+`@pixel-point/aval-compiler@1.1.0` and 2m12s with parallel codec lanes, shared
+staging, and worker-thread conversion (about 4.3x faster). All four output
+`.avl` SHA-256 hashes matched. This is a single workload and machine-specific
+measurement, not a general duration guarantee.
+
+The focused regression tests are:
+
+```sh
+npx vitest run --config vitest.m9.config.ts \
+  packages/compiler/test/task-pool.test.ts \
+  packages/compiler/test/unit-stage-cache.test.ts \
+  packages/compiler/test/video-yuv-spool.test.ts \
+  packages/compiler/test/parallel-codec-lanes.test.ts
+```
+
+The codec-lane integration test requires FFmpeg with `libx264` and `libx265`;
+it is skipped when either encoder is unavailable.
+
 Project `1.0` renditions use CRF. H.264/H.265 expose allowlisted presets, VP9
 exposes deadline/CPU controls, and AV1 exposes 8/10-bit, CPU, tile, row-MT, and
 thread controls. Direct input requires `--codec` and lowers through the same
